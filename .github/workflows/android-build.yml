@@ -63,6 +63,26 @@ jobs:
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Resolved PROJECT_DIR=$PROJECT_DIR"
 
+      - name: Patch export_presets.cfg for fast non-Gradle Debug APK and Gradle Release AAB
+        run: |
+          set -euo pipefail
+          python3 - << 'PYEOF'
+          import os, pathlib, re
+          p = pathlib.Path(os.environ["PROJECT_DIR"]) / "export_presets.cfg"
+          text = p.read_text(encoding="utf-8")
+          parts = text.split("[preset.1]", 1)
+          p0 = parts[0]
+          p1 = "[preset.1]" + parts[1] if len(parts) > 1 else ""
+          p0 = re.sub(r'^gradle_build/use_gradle_build=.*$', 'gradle_build/use_gradle_build=false', p0, flags=re.M)
+          p0 = re.sub(r'^gradle_build/min_sdk=.*$', 'gradle_build/min_sdk=""', p0, flags=re.M)
+          p0 = re.sub(r'^gradle_build/target_sdk=.*$', 'gradle_build/target_sdk=""', p0, flags=re.M)
+          if p1:
+            p1 = re.sub(r'^gradle_build/use_gradle_build=.*$', 'gradle_build/use_gradle_build=true', p1, flags=re.M)
+            p1 = re.sub(r'^gradle_build/export_format=.*$', 'gradle_build/export_format=1', p1, flags=re.M)
+          p.write_text(p0 + p1, encoding="utf-8")
+          print("Patched export_presets.cfg successfully.")
+          PYEOF
+
       - name: Set up OpenJDK ${{ env.JAVA_VERSION }}
         uses: actions/setup-java@v4
         with:
