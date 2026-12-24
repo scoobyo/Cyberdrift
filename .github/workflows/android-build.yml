@@ -1,0 +1,226 @@
+name: Cyberdrift Android Cloud Build (APK & AAB)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_aab:
+        description: "Also build AAB (Google Play Console)"
+        required: false
+        default: true
+        type: boolean
+
+env:
+  GODOT_VERSION: "4.7.2-stable"
+  GODOT_TEMPLATE_DIR: "4.7.2.stable"
+  GODOT_EDITOR_SETTINGS_VERSION: "4.7"
+  JAVA_VERSION: "17"
+  ANDROID_BUILD_TOOLS: "35.0.0"
+  ANDROID_COMPILE_SDK: "35"
+
+jobs:
+  build-android:
+    name: Build Cyberdrift Android APK & AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unpack Cyberdrift_Godot4.zip and locate project root
+        run: |
+          set -euo pipefail
+          if [ -f "Cyberdrift_Godot4.zip" ]; then
+            echo "Found Cyberdrift_Godot4.zip — unpacking..."
+            rm -rf _cyberdrift_src
+            mkdir -p _cyberdrift_src
+            unzip -qo Cyberdrift_Godot4.zip -d _cyberdrift_src
+            if [ -f "_cyberdrift_src/project.godot" ]; then
+              PROJECT_DIR="$(pwd)/_cyberdrift_src"
+            elif [ -f "_cyberdrift_src/Cyberdrift_Godot4/project.godot" ]; then
+              PROJECT_DIR="$(pwd)/_cyberdrift_src/Cyberdrift_Godot4"
+            else
+              FOUND="$(find _cyberdrift_src -maxdepth 3 -name 'project.godot' | head -n 1 || true)"
+              if [ -z "$FOUND" ]; then
+                echo "ERROR: project.godot not found inside Cyberdrift_Godot4.zip"
+                exit 1
+              fi
+              PROJECT_DIR="$(cd "$(dirname "$FOUND")" && pwd)"
+            fi
+          elif [ -f "project.godot" ]; then
+            echo "Using project.godot at repository root."
+            PROJECT_DIR="$(pwd)"
+          elif [ -f "Cyberdrift_Godot4/project.godot" ]; then
+            echo "Using project.godot in Cyberdrift_Godot4/ subfolder."
+            PROJECT_DIR="$(pwd)/Cyberdrift_Godot4"
+          else
+            echo "ERROR: Neither Cyberdrift_Godot4.zip nor project.godot found in repo."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Resolved PROJECT_DIR=$PROJECT_DIR"
+
+      - name: Set up OpenJDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-${{ env.ANDROID_COMPILE_SDK }} build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Cache Godot binary and export templates
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: |
+            /opt/godot
+            ~/.local/share/godot/export_templates/${{ env.GODOT_TEMPLATE_DIR }}
+          key: godot-${{ env.GODOT_VERSION }}-android-templates
+
+      - name: Download Godot ${{ env.GODOT_VERSION }} and export templates
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /opt/godot
+          sudo chown -R "$USER:$USER" /opt/godot
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip" -O /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /opt/godot
+          mv "/opt/godot/Godot_v${GODOT_VERSION}_linux.x86_64" /opt/godot/godot
+          chmod +x /opt/godot/godot
+          rm -f /tmp/godot.zip
+
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}"
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz" -O /tmp/templates.tpz
+          unzip -q /tmp/templates.tpz -d /tmp/templates_extract
+          mv /tmp/templates_extract/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
+          rm -rf /tmp/templates.tpz /tmp/templates_extract
+
+      - name: Add Godot to PATH
+        run: echo "/opt/godot" >> "$GITHUB_PATH"
+
+      - name: Generate debug keystore for sideload APK testing
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Configure Godot Android editor settings
+        run: |
+          set -euo pipefail
+          SETTINGS_DIR="$HOME/.config/godot"
+          mkdir -p "$SETTINGS_DIR"
+          SETTINGS_FILE="$SETTINGS_DIR/editor_settings-${GODOT_EDITOR_SETTINGS_VERSION}.tres"
+          cat > "$SETTINGS_FILE" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/android_sdk_path = "${ANDROID_SDK_ROOT}"
+          export/android/debug_keystore = "${HOME}/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
+      - name: Install Android Gradle build template
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_DIR/android/build"
+          echo "${GODOT_TEMPLATE_DIR}" > "$PROJECT_DIR/android/.build_version"
+          unzip -qo "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/android_source.zip" -d "$PROJECT_DIR/android/build"
+
+      - name: Import project resources (headless warm-up)
+        run: |
+          set -euo pipefail
+          godot --headless --path "$PROJECT_DIR" --editor --quit || true
+
+      - name: Build Debug APK (sideload testing)
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_DIR/build"
+          godot --headless --path "$PROJECT_DIR" --export-debug "Android Debug APK" "build/Cyberdrift-debug.apk"
+          ls -lh "$PROJECT_DIR/build/Cyberdrift-debug.apk"
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cyberdrift-debug-apk
+          path: ${{ env.PROJECT_DIR }}/build/Cyberdrift-debug.apk
+          retention-days: 30
+
+      - name: Configure release signing if GitHub Secrets are set
+        id: release-signing
+        if: github.event_name == 'push' || inputs.build_aab != false
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "Release keystore secrets detected — configuring signed AAB build."
+            echo "$KEYSTORE_B64" | base64 --decode > /tmp/cyberdrift-release.keystore
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=/tmp/cyberdrift-release.keystore" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            python3 - << 'PYEOF'
+          import os, pathlib
+          p = pathlib.Path(os.environ["PROJECT_DIR"]) / "export_presets.cfg"
+          text = p.read_text(encoding="utf-8")
+          text = text.replace('keystore/release=""', 'keystore/release="/tmp/cyberdrift-release.keystore"')
+          text = text.replace('keystore/release_user=""', f'keystore/release_user="{os.environ["KEY_ALIAS"]}"')
+          text = text.replace('keystore/release_password=""', f'keystore/release_password="{os.environ["KEY_PASS"]}"')
+          p.write_text(text, encoding="utf-8")
+          PYEOF
+          else
+            echo "No release keystore secrets set — building unsigned release AAB."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            python3 - << 'PYEOF'
+          import os, pathlib
+          p = pathlib.Path(os.environ["PROJECT_DIR"]) / "export_presets.cfg"
+          text = p.read_text(encoding="utf-8")
+          marker = "[preset.1.options]"
+          head, tail = text.split(marker, 1)
+          tail = tail.replace("package/signed=true", "package/signed=false", 1)
+          p.write_text(head + marker + tail, encoding="utf-8")
+          PYEOF
+          fi
+
+      - name: Build Release AAB (Google Play Console)
+        if: github.event_name == 'push' || inputs.build_aab != false
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_DIR/build"
+          godot --headless --path "$PROJECT_DIR" --export-release "Android Release AAB" "build/Cyberdrift-release.aab"
+          ls -lh "$PROJECT_DIR/build/Cyberdrift-release.aab"
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f /tmp/cyberdrift-release.keystore
+
+      - name: Upload Release AAB Artifact
+        if: github.event_name == 'push' || inputs.build_aab != false
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cyberdrift-release-aab
+          path: ${{ env.PROJECT_DIR }}/build/Cyberdrift-release.aab
+          retention-days: 30
